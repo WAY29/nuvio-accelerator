@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"log"
 	"math"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -15,12 +16,15 @@ const appName = "Nuvio Accelerator"
 //go:embed tray.png
 var trayIcon []byte
 
-func runTray(player string, cfg streamConfig) error {
+func runTray(player, dir string, cfg streamConfig) error {
 	b := newBridge(cfg)
 	var logs logBuffer
 	log.SetOutput(&logs)
 	log.SetFlags(log.Ltime)
 	mygo.App.SetName(appName)
+	if runtime.GOOS == "darwin" {
+		mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+	}
 	// Closing the log window releases its UI, not the running player session.
 	mygo.App.OnWindowAllClosed(func() {})
 	var result error
@@ -28,23 +32,33 @@ func runTray(player string, cfg streamConfig) error {
 		tray, err := mygo.NewTray(mygo.TrayOptions{
 			ID: "nuvio-accelerator", Icon: trayIcon, ToolTip: appName + " · 点击查看日志",
 		})
-		if err != nil {
-			result = err
-			mygo.App.Quit()
-			return
-		}
-		mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
 		var window *mygo.Window
-		tray.OnClick(func() {
+		showLogs := func() {
 			if window == nil || window.IsDestroyed() {
 				window = logWindow(&logs, b)
 			} else if window.IsMinimized() {
 				window.Restore()
 			}
 			window.Focus()
-		})
+		}
+		if err != nil {
+			if runtime.GOOS != "linux" {
+				result = err
+				mygo.App.Quit()
+				return
+			}
+			log.Printf("Tray unavailable: %v", err)
+			showLogs()
+		} else {
+			mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
+			tray.OnClick(showLogs)
+			if runtime.GOOS == "linux" {
+				// Some AppIndicator hosts only offer a menu, not a click event.
+				tray.SetMenu(mygo.NewMenu([]*mygo.MenuItem{{Label: "查看日志", Click: func(*mygo.MenuItem, *mygo.Window) { showLogs() }}}))
+			}
+		}
 		go func() {
-			err := run(player, b)
+			err := run(player, dir, b)
 			mygo.RunOnMain(func() {
 				result = err
 				mygo.App.Quit()

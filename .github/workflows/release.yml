@@ -1,4 +1,4 @@
-name: Release Windows x64
+name: Release desktop builds
 
 on:
   push:
@@ -31,22 +31,36 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
       - name: Install Windows cross-compiler and ZIP tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 zip unzip
 
-      - name: Test streaming and recovery
-        run: go test -race -tags=integration ./...
-
-      - name: Build and verify Windows package
+      - name: Test streaming, recovery and Java Agent
         run: |
-          make package VERSION="$GITHUB_REF_NAME"
+          make dist/nuvio-agent.jar
+          go test -race -tags=integration ./...
+
+      - name: Build and verify desktop packages
+        run: |
+          make package-all VERSION="$GITHUB_REF_NAME"
           unzip -t dist/nuvio-accelerator-windows-x64.zip
+          for platform in linux-x64 macos-arm64 macos-x64; do
+            tar -tzf "dist/nuvio-accelerator-$platform.tar.gz" nuvio-accelerator nuvio-agent.jar accelerator.conf
+          done
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/nuvio-accelerator-windows-x64.zip \
+          gh release create "$GITHUB_REF_NAME" \
+            dist/nuvio-accelerator-windows-x64.zip \
+            dist/nuvio-accelerator-linux-x64.tar.gz \
+            dist/nuvio-accelerator-macos-arm64.tar.gz \
+            dist/nuvio-accelerator-macos-x64.tar.gz \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
