@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"io"
 	"log"
 	"net"
@@ -46,22 +45,31 @@ func TestMediaTransportNegotiatesHTTP1(t *testing.T) {
 	}
 }
 
-func testBridge(t *testing.T, backend string, origin http.Handler) *bridge {
+type localBridge struct {
+	*bridge
+	base string
+}
+
+func testBridge(t *testing.T, origin http.Handler) *localBridge {
+	t.Helper()
+	return testConfiguredBridge(t, defaults(), origin)
+}
+
+func testConfiguredBridge(t *testing.T, cfg streamConfig, origin http.Handler) *localBridge {
 	t.Helper()
 	cdn := httptest.NewServer(origin)
 	t.Cleanup(cdn.Close)
-	tr := mediaTransport()
-	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	b := newBridge(cfg)
+	b.transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, cdn.Listener.Addr().String())
 	}
-	t.Cleanup(tr.CloseIdleConnections)
-	b := &bridge{secret: nonce(), hydra: hydraria{backend, defaultThreads}, transport: tr, players: make(map[string]*playback)}
-	s := httptest.NewUnstartedServer(b.routes())
-	b.base = "http://" + s.Listener.Addr().String()
-	s.Start()
+	s := httptest.NewServer(b.routes())
 	t.Cleanup(s.Close)
-	return b
+	t.Cleanup(b.close)
+	return &localBridge{b, s.URL}
 }
+
+var control = &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func request(t *testing.T, method, target, body string, headers http.Header, status int) ([]byte, http.Header) {
 	t.Helper()
@@ -89,7 +97,8 @@ func TestLogsOriginalURLBeforeProbe(t *testing.T) {
 	old := log.Writer()
 	log.SetOutput(&output)
 	defer log.SetOutput(old)
-	b := &bridge{secret: nonce(), players: make(map[string]*playback)}
+	b := newBridge(defaults())
+	defer b.close()
 	raw := addonURL + "?token=example%2Bvalue&file=1"
 	req := httptest.NewRequest("POST", "/"+b.secret+"/handle", strings.NewReader(raw))
 	b.routes().ServeHTTP(httptest.NewRecorder(), req)
@@ -99,39 +108,8 @@ func TestLogsOriginalURLBeforeProbe(t *testing.T) {
 }
 
 func TestPlayback(t *testing.T) {
-	var resolutions, tasks atomic.Int32
-	deleted := make(chan struct{}, 1)
-	created := make(chan string, 2)
-	var backendReads atomic.Int32
-	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.Path {
-		case "POST /api/tasks":
-			tasks.Add(1)
-			data, _ := io.ReadAll(r.Body)
-			var cfg struct {
-				Volumes        [][]string
-				Threads        int `json:"max_per_volume"`
-				Persist, Cache bool
-			}
-			if json.Unmarshal(data, &cfg) != nil || len(cfg.Volumes) != 1 || len(cfg.Volumes[0]) != 1 || cfg.Threads != 4 || cfg.Cache || cfg.Persist || bytes.Contains(data, []byte("private")) {
-				t.Error("unexpected or sensitive task config")
-				w.WriteHeader(400)
-				return
-			}
-			created <- cfg.Volumes[0][0]
-			io.WriteString(w, `{"task_id":"task1"}`)
-		case "DELETE /api/tasks/task1":
-			deleted <- struct{}{}
-			w.WriteHeader(204)
-		case "GET /stream/task1":
-			backendReads.Add(1)
-			http.ServeContent(w, r, "movie.mkv", time.Time{}, strings.NewReader("0123456789"))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(h.Close)
-	b := testBridge(t, h.URL, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var resolutions, reads atomic.Int32
+	b := testBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "addon.invalid" {
 			resolutions.Add(1)
 			if r.Header.Get("Authorization") != "private" {
@@ -143,12 +121,13 @@ func TestPlayback(t *testing.T) {
 		if r.Host != "cdn.invalid" || r.URL.RawQuery != "sign=private%2Bkey" || r.Header.Get("Referer") != "" || r.Header.Get("Authorization") != "" || r.UserAgent() != "Player" {
 			t.Error("wrong CDN headers or signed query")
 		}
+		reads.Add(1)
 		w.Header().Set("Content-Type", "video/x-matroska")
 		http.ServeContent(w, r, "movie.mkv", time.Time{}, strings.NewReader("0123456789"))
 	}))
 	register := b.base + "/" + b.secret + "/handle"
 	request(t, "POST", b.base+"/wrong/handle", addonURL, nil, 404)
-	id, _ := request(t, "POST", register, addonURL, http.Header{"X-Mpv-Cache-Bytes": {"16"}}, 200)
+	id, _ := request(t, "POST", register, addonURL, nil, 200)
 	play := b.base + "/play/" + string(id)
 	if resolutions.Load() != 0 || len(id) != 32 {
 		t.Fatal("registration should do no upstream I/O")
@@ -159,29 +138,22 @@ func TestPlayback(t *testing.T) {
 			t.Fatal("wrong playback data")
 		}
 	}
-	if backendReads.Load() != 6 {
-		t.Fatalf("expected 3 bounded reads per playback, got %d total", backendReads.Load())
-	}
-	source := <-created
-	if !strings.HasPrefix(source, b.base+"/source/") {
-		t.Fatal("not a local task")
-	}
-	request(t, "HEAD", source, "", nil, 200)
-	body, headers := request(t, "GET", source, "", http.Header{"Range": {"bytes=3-6"}}, 206)
-	if string(body) != "3456" || headers.Get("Content-Range") != "bytes 3-6/10" || resolutions.Load() != 1 || tasks.Load() != 1 {
+	request(t, "HEAD", play, "", nil, 200)
+	body, headers := request(t, "GET", play, "", http.Header{"Range": {"bytes=3-6"}}, 206)
+	if string(body) != "3456" || headers.Get("Content-Range") != "bytes 3-6/10" || resolutions.Load() != 1 || reads.Load() != 1 {
 		t.Fatal("seek or session reuse failed")
 	}
+	request(t, "GET", play, "", http.Header{"Range": {"bytes=10-"}}, 416)
+	p := b.live.Load()
 	request(t, "DELETE", register, "", nil, 204)
-	select {
-	case <-deleted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("task not deleted")
+	if p == nil || p.ctx.Err() == nil || b.live.Load() != nil {
+		t.Fatal("playback not released")
 	}
-	request(t, "GET", source, "", nil, 404)
+	request(t, "GET", play, "", nil, 404)
 }
 
 func TestBypass(t *testing.T) {
-	b := testBridge(t, "", http.NotFoundHandler())
+	b := testBridge(t, http.NotFoundHandler())
 	request(t, "POST", b.base+"/"+b.secret+"/handle", addonURL, http.Header{"X-Mpv-Cache-Bytes": {"0"}}, 204)
 	for _, raw := range []string{"file:///movie.mkv", "edl://foo", "http://127.0.0.1/a", "http://[::1]/a", "http://192.168.0.1/a", "https://cdn.invalid/a.M3U8?key=x", "https://cdn.invalid/a.mpd"} {
 		u, _ := url.Parse(raw)
@@ -190,7 +162,7 @@ func TestBypass(t *testing.T) {
 		}
 	}
 	for _, code := range []int{200, 403, 206} {
-		b := testBridge(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := testBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Content-Range", "bytes 0-0/999")
 			w.WriteHeader(code)
@@ -211,7 +183,7 @@ func TestProbeDiagnostics(t *testing.T) {
 		{200, "", "ignored Range"}, {403, "", "HTTP 403"},
 		{206, "bytes 0-0/*", "Content-Range"}, {206, "bytes 0-0/42", "unsupported media type"},
 	} {
-		b := testBridge(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := testBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Host == "addon.invalid" {
 				http.Redirect(w, r, "http://cdn.invalid/file?token=private", 302)
 				return
@@ -220,14 +192,14 @@ func TestProbeDiagnostics(t *testing.T) {
 			w.Header().Set("Content-Range", tc.contentRange)
 			w.WriteHeader(tc.status)
 		}))
-		_, err := resolve(t.Context(), b.transport, addonURL, nil)
+		_, err := resolve(t.Context(), b.transport, addonURL, nil, 1)
 		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "redirects=1") || strings.Contains(err.Error(), "private") {
 			t.Errorf("unexpected diagnostic: %v", err)
 		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := resolve(ctx, mediaTransport(), addonURL, nil)
+	_, err := resolve(ctx, mediaTransport(), addonURL, nil, probeSize)
 	if err == nil || !strings.Contains(err.Error(), "canceled") || strings.Contains(err.Error(), "private") {
 		t.Errorf("unexpected canceled diagnostic: %v", err)
 	}

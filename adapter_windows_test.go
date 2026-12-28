@@ -33,9 +33,8 @@ func TestNativeAdapter(t *testing.T) {
 	frame := append([]byte("FRAME\n"), make([]byte, 32*32*3/2)...)
 	video := append([]byte("YUV4MPEG2 W32 H32 F30:1 Ip A1:1 C420jpeg\n"), bytes.Repeat(frame, 180)...)
 	var served atomic.Bool
-	backend := startTestHydraria(t)
-	b := testBridge(t, backend, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Range") != "bytes=0-0" {
+	b := testBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-262143" {
 			served.Store(true)
 		}
 		w.Header().Set("Content-Type", "video/x-yuv4mpeg")
@@ -55,7 +54,9 @@ func TestNativeAdapter(t *testing.T) {
 	}
 	defer func() {
 		dll.NewProc("mpv_terminate_destroy").Call(h)
-		assertTasksReleased(t, backend)
+		if b.live.Load() != nil {
+			t.Error("native adapter did not release playback")
+		}
 	}()
 	for k, v := range map[string]string{"config": "no", "vo": "null", "ao": "null", "pause": "yes", "keep-open": "yes", "ytdl": "no", "http-header-fields": "User-Agent: NuvioTest", "demuxer-max-bytes": "150MiB", "stream-lavf-o": "reconnect_on_network_error=1,reconnect_delay_max=15"} {
 		if rc, _, _ := dll.NewProc("mpv_set_option_string").Call(h, uintptr(unsafe.Pointer(str(k))), uintptr(unsafe.Pointer(str(v)))); int32(rc) < 0 {
@@ -96,9 +97,8 @@ func TestNativeAdapter(t *testing.T) {
 		var pos float64
 		rc, _, _ := dll.NewProc("mpv_get_property").Call(h, uintptr(unsafe.Pointer(str("time-pos"))), 5, uintptr(unsafe.Pointer(&pos)))
 		if int32(rc) >= 0 && pos >= 1.95 && pos <= 2.05 && served.Load() {
-			tasks, _ := request(t, "GET", backend+"/api/tasks", "", nil, 200)
-			if strings.TrimSpace(string(tasks)) == "[]" {
-				t.Fatal("no Hydraria task")
+			if b.live.Load() == nil {
+				t.Fatal("no active playback")
 			}
 			t.Logf("loaded silent video at %.3f s; installation: %s", pos, installedPlayer())
 			return

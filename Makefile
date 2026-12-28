@@ -1,35 +1,36 @@
 CC_WIN := x86_64-w64-mingw32-gcc
+WINDRES := x86_64-w64-mingw32-windres
+# The tray uses native controls, and all media requests use HTTP/1.1.
+BUILD_TAGS := mygo_nowebview,mygo_noinspector,mygo_nodownload,nethttpomithttp2
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -s
-HYDRARIA := https://github.com/qy527145/hydraria/releases/download/v0.2.0/hydraria-x86_64-pc-windows-msvc.zip
-SHA256 := 80d4333a3dbe784e8aca914a8cdb2e641dbf4fcad90c8ff43531d1d556e2cbda
 
 .PHONY: build test package
-build: dist/nuvio-accelerator.exe dist/nuvio-mpv.dll dist/mpv.conf
+build: dist/nuvio-accelerator.exe dist/nuvio-mpv.dll dist/mpv.conf dist/accelerator.conf
 
-dist/mpv.conf: mpv.conf
+dist/%.conf: %.conf
 	mkdir -p dist
 	cp $< $@
 
-dist/nuvio-accelerator.exe: $(filter-out %_test.go,$(wildcard *.go)) go.mod go.sum
+icon_windows_amd64.syso: native/accelerator.ico
+	printf '1 ICON "%s"\n' $< | $(WINDRES) -J rc -O coff -o $@
+
+dist/nuvio-accelerator.exe: $(filter-out %_test.go,$(wildcard *.go)) go.mod go.sum tray.png icon_windows_amd64.syso Makefile
 	mkdir -p dist
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o $@ .
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags=$(BUILD_TAGS) -trimpath -ldflags="-s -w -H=windowsgui -X main.buildID=$$(sha256sum $^ | sha256sum | cut -c1-10)" -o $@ .
 
 dist/nuvio-mpv.dll: native/adapter.c
 	mkdir -p dist
 	$(CC_WIN) $(CFLAGS) -shared -o $@ $< -lwinhttp
 
-.build/hydraria-windows.zip:
+package: build
 	mkdir -p .build
-	curl --fail --location --proto '=https' -o $@.part $(HYDRARIA)
-	mv $@.part $@
-
-package: build .build/hydraria-windows.zip
-	printf '%s  %s\n' $(SHA256) .build/hydraria-windows.zip | sha256sum -c -
-	unzip -p .build/hydraria-windows.zip hydraria.exe > dist/hydraria.exe
-	unzip -p .build/hydraria-windows.zip LICENSE > dist/Hydraria-LICENSE.txt
 	install -m 0644 "$$(go env GOROOT)/LICENSE" dist/Go-LICENSE.txt
-	install -m 0644 "$$(go list -m -f '{{.Dir}}' golang.org/x/sys)/LICENSE" dist/x-sys-LICENSE.txt
-	zip -q -j dist/nuvio-accelerator-windows-x64.zip dist/nuvio-accelerator.exe dist/nuvio-mpv.dll dist/mpv.conf dist/hydraria.exe dist/Hydraria-LICENSE.txt dist/Go-LICENSE.txt dist/x-sys-LICENSE.txt README.md
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go list -tags=$(BUILD_TAGS) -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' . > .build/modules.txt
+	sort -u .build/modules.txt | while read -r name dir; do \
+		printf '\n%s\n\n' "$$name"; cat "$$dir/LICENSE" || exit 1; \
+	done > dist/Third-Party-Licenses.txt
+	rm -f dist/nuvio-accelerator-windows-x64.zip
+	zip -9 -q -j dist/nuvio-accelerator-windows-x64.zip dist/nuvio-accelerator.exe dist/nuvio-mpv.dll dist/mpv.conf dist/accelerator.conf dist/Go-LICENSE.txt dist/Third-Party-Licenses.txt README.md
 
 test:
 	go test -race ./...

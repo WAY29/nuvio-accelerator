@@ -2,131 +2,122 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// v0.2.0's temporary staging path schedules the entire requested range. Give
-// it at most a quarter of mpv's forward budget, not the rest of the movie.
-func prefetchWindow(header string) int64 {
-	const ceiling = 64 << 20
-	limit, err := strconv.ParseInt(header, 10, 64)
-	if err != nil || limit < 0 {
-		return ceiling
+// ServeContent handles range validation, suffixes, HEAD, 416 and HTTP framing.
+// We only need a bound on speculative reads for a single short player request.
+func readLimit(header string, size int64) int64 {
+	part, ok := strings.CutPrefix(header, "bytes=")
+	left, right, dash := strings.Cut(part, "-")
+	if !ok || !dash || strings.TrimSpace(left) == "" || strings.Contains(part, ",") {
+		return size
 	}
-	if limit == 0 {
-		return 0
+	b, err := strconv.ParseInt(strings.TrimSpace(right), 10, 64)
+	if err == nil && b >= 0 && b < size {
+		return b + 1
 	}
-	return min(ceiling, max(1, limit/4))
+	return size
 }
 
-func matchesRange(resp *http.Response, interval string, size int64) bool {
-	part, ok := strings.CutPrefix(interval, "bytes=")
-	return ok && resp.StatusCode == http.StatusPartialContent &&
-		resp.Header.Get("Content-Range") == fmt.Sprintf("bytes %s/%d", part, size)
-}
-
-var localStreams = mediaTransport()
-
-// mpv sees one ordinary seekable file. Only open the next Hydraria range when
-// mpv drains this one. No second media cache is kept by the launcher.
-func (b *bridge) stream(p *playback, w http.ResponseWriter, r *http.Request) {
+func (p *prefetcher) serve(w http.ResponseWriter, r *http.Request) {
 	meta := p.source.initial
-	reader := &windowReader{ctx: r.Context(), source: p.source, streamURL: b.hydra.base + "/stream/" + p.task,
-		window: p.window, limit: meta.size}
-	defer reader.close()
-	// Don't start a full prefetch window for a small, bounded player probe.
-	if _, end, ok := strings.Cut(r.Header.Get("Range"), "-"); ok && !strings.HasPrefix(r.Header.Get("Range"), "bytes=-") {
-		if n, err := strconv.ParseInt(end, 10, 64); err == nil && n >= 0 && n < meta.size {
-			reader.limit = n + 1
-		}
+	reader := &windowReader{p: p, ctx: r.Context(), limit: meta.size}
+	// We expose neither ETag nor modtime, so If-Range always selects the full file.
+	if r.Header.Get("If-Range") == "" {
+		reader.limit = readLimit(r.Header.Get("Range"), meta.size)
 	}
+	defer context.AfterFunc(r.Context(), func() {
+		p.mu.Lock()
+		p.ready.Broadcast()
+		p.mu.Unlock()
+	})()
 	w.Header().Set("Content-Type", meta.mime)
 	http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(reader, 0, meta.size))
 }
 
 type windowReader struct {
-	ctx           context.Context
-	source        *mediaSource
-	streamURL     string
-	window, limit int64
-	body          io.ReadCloser
-	pos, end      int64
-	direct        bool
+	p                       *prefetcher
+	ctx                     context.Context
+	limit, next, continuous int64
+	id                      uint64
+	side                    bool
+	probe                   *block
 }
 
-func (r *windowReader) close() {
-	if r.body != nil {
-		r.body.Close()
-		r.body = nil
+func (r *windowReader) ReadAt(dst []byte, off int64) (int, error) {
+	p := r.p
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if off != r.next {
+		// A multipart response can jump from a tail probe back to the file head.
+		r.continuous = 0
+		r.side = false
+		r.probe = nil
 	}
-}
-
-func (r *windowReader) open(off int64, direct bool) error {
-	r.close()
-	r.pos = off
-	if !direct {
-		r.end = off + min(r.window, r.limit-off)
-	}
-	interval := fmt.Sprintf("bytes=%d-%d", off, r.end-1)
-	if !direct {
-		req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.streamURL, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Range", interval)
-		resp, err := localStreams.RoundTrip(req)
-		if err == nil {
-			if matchesRange(resp, interval, r.source.initial.size) {
-				r.body = resp.Body
-				r.direct = false
-				return nil
-			}
-			resp.Body.Close()
+	if !r.side && r.id == 0 {
+		// Use the actual offset chosen by ServeContent, including suffix ranges.
+		r.side = r.limit-off <= min(probeSize, p.chunk)
+		if !r.side {
+			p.owner++
+			r.id = p.owner
+			p.ready.Broadcast()
 		}
 	}
-	if err := r.ctx.Err(); err != nil {
-		return err
-	}
-	log.Printf("Hydraria interrupted at byte %d; using one connection for this window", off)
-	resp, err := r.source.fetch(r.ctx, interval)
-	if err != nil {
-		return err
-	}
-	r.body = resp.Body
-	r.direct = true
-	return nil
-}
-
-func (r *windowReader) ReadAt(p []byte, off int64) (int, error) {
 	n := 0
-	for n < len(p) {
+	for n < len(dst) {
+		if r.ctx.Err() != nil || p.ctx.Err() != nil || (!r.side && r.id != p.owner) {
+			return n, context.Canceled
+		}
 		if off >= r.limit {
 			return n, io.EOF
 		}
-		if r.body == nil || off != r.pos || off == r.end {
-			if err := r.open(off, false); err != nil {
-				return n, err
+		var b *block
+		if r.side {
+			// A short index lookup must not evict the playhead or fan out to four ranges.
+			b = r.probe
+			if b == nil {
+				b = p.find(off)
+			}
+			if b == nil {
+				data := make([]byte, r.limit-off)
+				p.mu.Unlock()
+				err := p.source.download(r.ctx, off, data, nil)
+				p.mu.Lock()
+				if err != nil {
+					return n, err
+				}
+				b = &block{start: off, data: data, filled: len(data)}
+				r.probe = b
+			}
+		} else {
+			b = p.advance(off, r.limit, r.continuous)
+		}
+		if b != nil {
+			i := int(off - b.start)
+			if i < b.filled {
+				m := copy(dst[n:], b.data[i:b.filled])
+				n += m
+				off += int64(m)
+				r.continuous += int64(m)
+				r.next = off
+				if !r.side {
+					p.position = off
+				}
+				continue
+			}
+			if b.err != nil {
+				if !r.side {
+					p.dropFirst()
+				}
+				return n, b.err
 			}
 		}
-		chunk := int(min(int64(len(p)-n), r.end-off))
-		count, err := io.ReadFull(r.body, p[n:n+chunk])
-		n += count
-		off += int64(count)
-		r.pos = off
-		if err != nil {
-			if r.direct || r.ctx.Err() != nil {
-				return n, err
-			}
-			if err := r.open(off, true); err != nil {
-				return n, err
-			}
-		}
+		p.ready.Wait()
 	}
 	return n, nil
 }

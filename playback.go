@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
@@ -17,8 +18,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const probeSize = 256 << 10
 
 func nonce() string {
 	var b [16]byte
@@ -26,7 +30,7 @@ func nonce() string {
 	return hex.EncodeToString(b[:])
 }
 
-// HTTP/2 would put all of Hydraria's parallel reads back on one TCP connection.
+// Share this pool across probes, redirects, range reads and seeks.
 func mediaTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Protocols = new(http.Protocols)
@@ -38,27 +42,11 @@ func mediaTransport() *http.Transport {
 	t.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	t.Proxy = nil
 	t.DisableCompression = true
-	t.MaxIdleConnsPerHost = 16
+	t.IdleConnTimeout = 120 * time.Second
 	t.ResponseHeaderTimeout = 15 * time.Second
 	dialer := net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := dialer.DialContext(ctx, network, addr)
-		if err != nil {
-			return nil, err
-		}
-		return idleConn{conn}, nil
-	}
+	t.DialContext = dialer.DialContext
 	return t
-}
-
-// A range can take minutes on a slow link. Only time out a lack of progress.
-type idleConn struct{ net.Conn }
-
-func (c idleConn) Read(buf []byte) (int, error) {
-	if err := c.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
-		return 0, err
-	}
-	return c.Conn.Read(buf)
 }
 
 func candidate(u *url.URL) bool {
@@ -120,15 +108,17 @@ func networkFailure(err error) string {
 var mediaType = regexp.MustCompile(`^[a-z0-9.+_-]{1,24}/[a-z0-9.+_-]{1,48}$`)
 
 type mediaTarget struct {
-	url        string
-	headers    http.Header
-	size       int64
-	mime, etag string
+	url         string
+	headers     http.Header
+	size        int64
+	mime, etag  string
+	head        []byte
+	fingerprint [32]byte
 }
 
 // Resolve the addon's redirects once. Only return errors safe to log: no URLs,
 // query strings, cookies, raw network errors or redirect locations.
-func resolve(ctx context.Context, transport http.RoundTripper, original string, headers http.Header) (*mediaTarget, error) {
+func resolve(ctx context.Context, transport http.RoundTripper, original string, headers http.Header, length int64) (*mediaTarget, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, original, nil)
 	if err != nil {
 		return nil, errors.New("invalid playback URL")
@@ -138,7 +128,7 @@ func resolve(ctx context.Context, transport http.RoundTripper, original string, 
 			req.Header.Set(name, value)
 		}
 	}
-	req.Header.Set("Range", "bytes=0-0")
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", length-1))
 	req.Header.Set("Accept-Encoding", "identity")
 	redirects := 0
 	client := http.Client{Transport: transport, Timeout: 12 * time.Second, CheckRedirect: func(next *http.Request, via []*http.Request) error {
@@ -174,9 +164,10 @@ func resolve(ctx context.Context, transport http.RoundTripper, original string, 
 	case resp.StatusCode != http.StatusPartialContent:
 		return fail("upstream rejected probe")
 	}
-	total, ranged := strings.CutPrefix(resp.Header.Get("Content-Range"), "bytes 0-0/")
+	part, total, ranged := strings.Cut(resp.Header.Get("Content-Range"), "/")
 	size, sizeErr := strconv.ParseInt(total, 10, 64)
-	if !ranged || sizeErr != nil || size <= 0 {
+	length = min(length, size)
+	if !ranged || sizeErr != nil || size <= 0 || part != fmt.Sprintf("bytes 0-%d", length-1) {
 		return fail("missing or unexpected Content-Range")
 	}
 	if !(strings.HasPrefix(mime, "video/") || mime == "application/octet-stream" || mime == "application/x-matroska" || mime == "") {
@@ -185,24 +176,57 @@ func resolve(ctx context.Context, transport http.RoundTripper, original string, 
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	return &mediaTarget{url: resp.Request.URL.String(), headers: resp.Request.Header.Clone(), size: size, mime: mime, etag: resp.Header.Get("ETag")}, nil
+	// Consume the complete probe for connection reuse and feed it to the player.
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return fail("encoded probe")
+	}
+	head := make([]byte, length)
+	if _, err = io.ReadFull(resp.Body, head); err != nil || !atEOF(resp.Body) {
+		return fail("invalid probe length")
+	}
+	return &mediaTarget{url: resp.Request.URL.String(), headers: resp.Request.Header.Clone(), size: size, mime: mime, etag: resp.Header.Get("ETag"), head: head, fingerprint: sha256.Sum256(head)}, nil
+}
+
+func atEOF(body io.Reader) bool {
+	var extra [1]byte
+	n, err := body.Read(extra[:])
+	return n == 0 && err == io.EOF
 }
 
 type playback struct {
 	url, token string
 	mu         sync.Mutex
-	closed     bool
-	task       string
-	source     *mediaSource
+	ctx        context.Context
+	cancel     context.CancelFunc
+	reader     *prefetcher
 	window     int64
 }
 
 type bridge struct {
-	base, secret string
-	hydra        hydraria
-	transport    http.RoundTripper
-	mu           sync.Mutex
-	players      map[string]*playback
+	streamConfig
+	secret    string
+	transport *http.Transport
+	live      atomic.Pointer[prefetcher]
+	mu        sync.Mutex
+	players   map[string]*playback
+}
+
+func newBridge(cfg streamConfig) *bridge {
+	tr := mediaTransport()
+	tr.MaxConnsPerHost = cfg.threads
+	tr.MaxIdleConnsPerHost = cfg.threads
+	return &bridge{streamConfig: cfg, secret: nonce(), transport: tr, players: make(map[string]*playback)}
+}
+
+func (b *bridge) close() {
+	b.mu.Lock()
+	for _, p := range b.players {
+		p.cancel()
+	}
+	clear(b.players)
+	b.live.Store(nil)
+	b.mu.Unlock()
+	b.transport.CloseIdleConnections()
 }
 
 func (b *bridge) routes() http.Handler {
@@ -210,7 +234,6 @@ func (b *bridge) routes() http.Handler {
 	mux.HandleFunc("POST /"+b.secret+"/{handle}", b.register)
 	mux.HandleFunc("DELETE /"+b.secret+"/{handle}", b.register)
 	mux.HandleFunc("GET /play/{token}", b.play)
-	mux.HandleFunc("GET /source/{token}", b.serveOrigin)
 	return mux
 }
 
@@ -225,9 +248,10 @@ func (b *bridge) register(w http.ResponseWriter, r *http.Request) {
 		} else {
 			raw := string(data)
 			log.Printf("Nuvio URL: %q", raw)
-			window := prefetchWindow(r.Header.Get("X-Mpv-Cache-Bytes"))
+			window := b.prefetchWindow(r.Header.Get("X-Mpv-Cache-Bytes"))
 			if u, err := url.Parse(raw); err == nil && candidate(u) && window > 0 {
 				next = &playback{url: raw, token: nonce(), window: window}
+				next.ctx, next.cancel = context.WithCancel(context.Background())
 			} else {
 				log.Print("Direct playback: cache disabled, local, playlist or unsupported URL")
 			}
@@ -242,25 +266,19 @@ func (b *bridge) register(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mu.Unlock()
 	if old != nil {
-		go b.release(old)
+		old.cancel()
+		old.mu.Lock()
+		if old.reader != nil {
+			b.live.CompareAndSwap(old.reader, nil)
+			log.Print("Playback stopped; ", old.reader.source.stats.summary())
+		}
+		old.mu.Unlock()
 	}
 	if next == nil {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	io.WriteString(w, next.token)
-}
-
-func (b *bridge) release(p *playback) {
-	p.mu.Lock()
-	p.closed = true
-	id := p.task
-	p.mu.Unlock()
-	if id != "" {
-		if err := b.hydra.remove(id); err != nil {
-			log.Print("Hydraria task cleanup failed")
-		}
-	}
 }
 
 func (b *bridge) lookup(r *http.Request) *playback {
@@ -280,51 +298,33 @@ func (b *bridge) play(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if !b.prepare(p, w, r) {
-		return
-	}
-	b.stream(p, w, r)
-}
-
-func (b *bridge) prepare(p *playback, w http.ResponseWriter, r *http.Request) bool {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	defer context.AfterFunc(p.ctx, cancel)()
+	r = r.WithContext(ctx)
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		http.NotFound(w, r)
-		return false
-	}
-	if p.task == "" {
+	if p.reader == nil && p.ctx.Err() == nil {
 		start := time.Now()
-		target, err := resolve(r.Context(), b.transport, p.url, r.Header)
+		stats := &streamStats{}
+		tr := trackedTransport{b.transport, stats}
+		target, err := resolve(ctx, tr, p.url, r.Header, min(probeSize, chunkSize(p.window, b.threads)))
 		if err != nil {
+			p.mu.Unlock()
+			if ctx.Err() != nil {
+				return
+			}
 			log.Printf("Direct playback: %v after %dms", err, time.Since(start).Milliseconds())
 			http.Redirect(w, r, p.url, http.StatusTemporaryRedirect)
-			return false
+			return
 		}
-		p.source = &mediaSource{original: p.url, headers: r.Header.Clone(), transport: b.transport, initial: target, current: target}
-		p.task, err = b.hydra.create(r.Context(), b.base+"/source/"+p.token)
-		if err != nil {
-			log.Print("Direct playback: Hydraria unavailable")
-			http.Redirect(w, r, p.url, http.StatusTemporaryRedirect)
-			return false
-		}
-		log.Printf("Accelerated playback: up to %d parallel ranges, Hydraria window %d MiB", b.hydra.threads, p.window>>20)
+		s := newSource(p.url, r.Header, tr, target, b.threads, stats)
+		p.reader = newPrefetcher(p.ctx, s, p.window)
+		b.live.Store(p.reader)
+		log.Printf("Accelerated playback: up to %d parallel ranges, %.1f MiB per range, %.1f MiB window", b.threads, float64(p.reader.chunk)/mib, float64(p.window)/mib)
 	}
-	return true
-}
-
-func (b *bridge) serveOrigin(w http.ResponseWriter, r *http.Request) {
-	p := b.lookup(r)
-	if p == nil {
-		http.NotFound(w, r)
-		return
-	}
-	p.mu.Lock()
-	source := p.source
+	reader := p.reader
 	p.mu.Unlock()
-	if source == nil {
-		http.NotFound(w, r)
-		return
+	if reader != nil && ctx.Err() == nil {
+		reader.serve(w, r)
 	}
-	source.ServeHTTP(w, r)
 }

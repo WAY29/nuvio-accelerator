@@ -2,15 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/iotest"
 	"testing/synctest"
 	"time"
 )
@@ -23,7 +22,7 @@ func TestSharedRecovery(t *testing.T) {
 	var visits, expired atomic.Int32
 	var allStarted sync.WaitGroup
 	allStarted.Add(4)
-	b := testBridge(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	b := testBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host == "addon.invalid" {
 			http.Redirect(w, r, fmt.Sprintf("http://cdn.invalid/%d", visits.Add(1)), 302)
 			return
@@ -38,33 +37,51 @@ func TestSharedRecovery(t *testing.T) {
 		w.Header().Set("Content-Type", "video/mp4")
 		http.ServeContent(w, r, "v.mp4", time.Time{}, strings.NewReader("0123456789"))
 	}))
-	old, err := resolve(t.Context(), b.transport, addonURL, nil)
+	old, err := resolve(t.Context(), b.transport, addonURL, nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &mediaSource{initial: old, current: old, transport: b.transport, original: addonURL}
+	s := newSource(addonURL, nil, b.transport, old, defaultThreads, &streamStats{})
 	var readers sync.WaitGroup
 	for i := 1; i <= 4; i++ {
 		readers.Go(func() {
-			resp, err := s.fetch(t.Context(), fmt.Sprintf("bytes=%d-%d", i, i))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer resp.Body.Close()
-			data, err := io.ReadAll(resp.Body)
+			data := make([]byte, 1)
+			err := s.download(t.Context(), int64(i), data, nil)
 			if err != nil || string(data) != fmt.Sprint(i) {
 				t.Errorf("bad retry for byte %d", i)
 			}
 		})
 	}
 	readers.Wait()
-	if visits.Load() != 2 || expired.Load() != 4 || s.failures != 0 {
+	if visits.Load() != 2 || expired.Load() != 4 || s.failures != 0 || s.capacity() != 2 {
 		t.Fatalf("addon visits=%d, expired reads=%d, failures=%d", visits.Load(), expired.Load(), s.failures)
 	}
+	old.fingerprint[0]++
+	if _, err := s.renew(t.Context()); !errors.Is(err, errChanged) {
+		t.Fatal("accepted a different file of the same size")
+	}
+	old.fingerprint[0]--
 	old.size++
-	if _, err := s.renew(t.Context()); err == nil {
-		t.Fatal("accepted a different file")
+	if _, err := s.renew(t.Context()); !errors.Is(err, errChanged) {
+		t.Fatal("accepted a different file size")
+	}
+}
+
+func TestRejectChangedRange(t *testing.T) {
+	target := &mediaTarget{url: addonURL, headers: make(http.Header), size: 42, etag: `"original"`}
+	calls := 0
+	tr := transportFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Header.Get("If-Range") != target.etag {
+			t.Fatal("missing strong validator")
+		}
+		return &http.Response{StatusCode: 206, ContentLength: 2, Header: http.Header{"Content-Range": {"bytes 8-9/42"}, "Etag": {`"replacement"`}}, Body: io.NopCloser(strings.NewReader("ab"))}, nil
+	})
+	s := newSource(addonURL, nil, tr, target, defaultThreads, &streamStats{})
+	for range 2 {
+		if err := s.download(t.Context(), 8, make([]byte, 2), nil); !errors.Is(err, errChanged) || calls != 1 || s.stats.downloaded.Load() != 0 {
+			t.Fatal("mismatched file not rejected")
+		}
 	}
 }
 
@@ -80,58 +97,77 @@ func TestOutageBackoff(t *testing.T) {
 			return nil, io.EOF
 		})
 		target := &mediaTarget{url: addonURL, headers: make(http.Header), size: 42}
-		s := &mediaSource{initial: target, current: target, original: addonURL, transport: tr}
+		s := newSource(addonURL, nil, tr, target, defaultThreads, &streamStats{})
 		ctx, cancel := context.WithTimeout(t.Context(), 14*time.Second)
 		defer cancel()
-		go func() { _, _ = s.fetch(ctx, "bytes=0-1") }()
+		go func() { _ = s.download(ctx, 0, make([]byte, 2), nil) }()
 		synctest.Wait()
 		for range 3 {
-			go func() { _, _ = s.fetch(ctx, "bytes=0-1") }()
+			go func() { _ = s.download(ctx, 0, make([]byte, 2), nil) }()
 		}
 		<-ctx.Done()
 		synctest.Wait()
-		if fmt.Sprint(calls) != "[0s 5s 7s 11s]" || s.recovering != nil {
+		if fmt.Sprint(calls) != "[0s 5s 7s 11s]" || s.active != 0 || s.limit != 1 {
 			t.Fatalf("outage retries: %v", calls)
 		}
 	})
 }
 
 func TestInterruptedWindowResumesAtExactOffset(t *testing.T) {
-	const start int64 = 10 << 30
-	const size = start + 10
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, size-1, size))
-		w.Header().Set("Content-Length", "10")
-		w.WriteHeader(206)
-		io.WriteString(w, "0123")
-	}))
-	defer backend.Close()
-	target := &mediaTarget{url: addonURL, headers: make(http.Header), size: size}
-	s := &mediaSource{initial: target, current: target, original: addonURL, transport: transportFunc(func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("Range") != fmt.Sprintf("bytes=%d-%d", start+4, size-1) {
-			t.Fatalf("wrong resume offset: %s", r.Header.Get("Range"))
+	synctest.Test(t, func(t *testing.T) {
+		const start int64 = 10 << 30
+		const size = start + 10
+		target := &mediaTarget{url: addonURL, headers: make(http.Header), size: size}
+		calls := 0
+		tr := transportFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			off, body := start, "0123"
+			if calls == 2 {
+				off, body = start+4, "456789"
+			}
+			if r.Header.Get("Range") != fmt.Sprintf("bytes=%d-%d", off, size-1) {
+				t.Fatalf("wrong resume offset: %s", r.Header.Get("Range"))
+			}
+			return &http.Response{StatusCode: 206, ContentLength: size - off, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", off, size-1, size)}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		s := newSource(addonURL, nil, tr, target, defaultThreads, &streamStats{})
+		buf := make([]byte, 10)
+		if err := s.download(t.Context(), start, buf, nil); calls != 2 || err != nil || string(buf) != "0123456789" {
+			t.Fatalf("after %d requests got %q: %v", calls, buf, err)
 		}
-		return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start+4, size-1, size)}}, Body: io.NopCloser(strings.NewReader("456789"))}, nil
-	})}
-	r := &windowReader{ctx: t.Context(), source: s, streamURL: backend.URL, window: 64 << 20, limit: size}
-	defer r.close()
-	buf := make([]byte, 10)
-	if n, err := r.ReadAt(buf, start); n != 10 || err != nil || string(buf) != "0123456789" {
-		t.Fatalf("read %d %q: %v", n, buf, err)
-	}
+		if s.capacity() != 2 {
+			t.Fatal("immediate return to full parallelism")
+		}
+		time.Sleep(30 * time.Second)
+		if s.capacity() != 3 || s.capacity() != 3 {
+			t.Fatal("expected one increase after 30s")
+		}
+		time.Sleep(30 * time.Second)
+		if s.capacity() != 4 {
+			t.Fatal("concurrency did not recover")
+		}
+	})
 }
 
+type stalledBody struct{ ctx context.Context }
+
+func (b stalledBody) Read([]byte) (int, error) { <-b.ctx.Done(); return 0, b.ctx.Err() }
+func (b stalledBody) Close() error             { return nil }
+
 func TestBodyStallTriggersBackoff(t *testing.T) {
-	target := &mediaTarget{url: addonURL, headers: make(http.Header), size: 10}
-	s := &mediaSource{initial: target, current: target, original: addonURL, transport: transportFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 206, Header: http.Header{"Content-Range": {"bytes 0-9/10"}}, Body: io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))}, nil
-	})}
-	resp, err := s.fetch(t.Context(), "bytes=0-9")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if _, err = io.ReadAll(resp.Body); err == nil || s.failures != 1 || !s.retryAt.After(time.Now()) {
-		t.Fatal("body error did not close the recovery gate")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		target := &mediaTarget{url: addonURL, headers: make(http.Header), size: 10}
+		start := time.Now()
+		tr := transportFunc(func(r *http.Request) (*http.Response, error) {
+			var body io.ReadCloser = stalledBody{r.Context()}
+			if time.Since(start) > 0 {
+				body = io.NopCloser(strings.NewReader("0123456789"))
+			}
+			return &http.Response{StatusCode: 206, ContentLength: 10, Header: http.Header{"Content-Range": {"bytes 0-9/10"}}, Body: body}, nil
+		})
+		s := newSource(addonURL, nil, tr, target, defaultThreads, &streamStats{})
+		if err := s.download(t.Context(), 0, make([]byte, 10), nil); err != nil || time.Since(start) != 21*time.Second || s.limit != 2 {
+			t.Fatalf("unexpected stall recovery: %v after %v", err, time.Since(start))
+		}
+	})
 }

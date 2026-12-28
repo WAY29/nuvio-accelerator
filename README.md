@@ -10,9 +10,11 @@
 ## 使用
 
 1. 完全退出 Nuvio，包括系统托盘里的程序。
-2. 双击 `nuvio-accelerator.exe`，等待 Nuvio 自动启动。播放期间请保持控制台窗口打开。
-3. 像平时一样用 Nuvio 的**内置播放器**观看视频。控制台显示 `Accelerated playback` 表示已启用加速，`Direct playback` 表示直连播放。
+2. 双击 `nuvio-accelerator.exe`，Nuvio 会自动启动，加速器在 Windows 系统托盘运行。
+3. 用 Nuvio 的**内置播放器**观看视频。点击托盘里的双箭头图标查看下载速度、连接复用率和日志。`Accelerated playback` 表示已加速，`Direct playback` 表示直连。
 
-不需要加速时，退出 Nuvio，再用原来的快捷方式启动即可。
+关闭日志窗口不影响播放。完全退出 Nuvio 后，加速器会自动退出。不需要加速时，用原来的 Nuvio 快捷方式启动即可。
 
-> 分享截图或日志前，请遮住 `Nuvio URL` 这一行，里面可能包含账号密钥。
+可选：用记事本修改同目录的 `accelerator.conf`，调整并发上限（默认 4）、分块大小（默认 16 MiB）和预取内存。完全退出 Nuvio 后重新启动加速器生效。更新时请保留自己的 `accelerator.conf` 和 `mpv.conf`。
+
+> 「复制诊断日志」会自动移除播放链接。截图前请遮住 `Nuvio URL` 和 `CDN URL`，里面可能包含账号密钥。

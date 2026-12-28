@@ -4,115 +4,114 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
-	"net"
+	"math/rand"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func startTestHydraria(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+// Not aligned with any block boundary, so out-of-order or duplicate blocks
+// are visible without keeping a second copy of the 1 GiB fixture in memory.
+type pattern []byte
+
+func (data pattern) ReadAt(dst []byte, off int64) (int, error) {
+	written := 0
+	for written < len(dst) {
+		written += copy(dst[written:], data[(off+int64(written))%int64(len(data)):])
 	}
-	addr := l.Addr().String()
-	l.Close()
-	dir := t.TempDir()
-	cmd := exec.Command(os.Getenv("HYDRARIA_BIN"), "--bind", addr, "--cache-dir", filepath.Join(dir, "cache"), "--state-file", filepath.Join(dir, "tasks.json"))
-	cmd.Env = append(os.Environ(), "NO_PROXY=127.0.0.1,localhost,::1")
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
-	backend := "http://" + addr
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if r, err := control.Get(backend + "/healthz"); err == nil {
-			r.Body.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("Hydraria startup timed out")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return backend
+	return written, nil
 }
 
-func TestHydraria(t *testing.T) {
-	backend := startTestHydraria(t)
-	data := bytes.Repeat([]byte("0123456789abcdefg"), 2<<20)
-	var redirects, active, peak atomic.Int32
-	var outage atomic.Bool
-	b := testBridge(t, backend, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host == "addon.invalid" {
-			redirects.Add(1)
-			http.Redirect(w, r, "http://cdn.invalid/video?token=private", 302)
+func TestLongStream(t *testing.T) {
+	const size = 1 << 30
+	data := make(pattern, mib+7)
+	rand.New(rand.NewSource(5)).Read(data)
+	var sockets sync.Map
+	var calls, active, peak atomic.Int32
+	allStarted := make(chan struct{})
+	b := testBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sockets.Store(r.RemoteAddr, true)
+		call := calls.Add(1)
+		n := active.Add(1)
+		defer active.Add(-1)
+		for old := peak.Load(); old < n && !peak.CompareAndSwap(old, n); old = peak.Load() {
+		}
+		if call == 5 {
+			close(allStarted)
+		}
+		var start, last int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &last); err != nil || last >= size || last < start || last-start >= 16*mib {
+			t.Errorf("bad request %q", r.Header.Get("Range"))
+			w.WriteHeader(416)
 			return
 		}
-		if r.Method == "GET" && r.Header.Get("Range") != "bytes=0-0" {
-			n := active.Add(1)
-			defer active.Add(-1)
-			for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+		length := last - start + 1
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, last, size))
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.WriteHeader(206)
+		part := io.NewSectionReader(data, start, length)
+		if call >= 2 && call <= 5 {
+			// Do not let the first block finish until the player consumed enough
+			// of its live prefix to unlock all four prefetchers.
+			if call == 2 {
+				io.CopyN(w, part, 4*mib)
 			}
-			time.Sleep(35 * time.Millisecond)
-			if !outage.Swap(true) {
-				w.WriteHeader(http.StatusBadGateway)
+			select {
+			case <-allStarted:
+			case <-r.Context().Done():
+				return
+			case <-time.After(8 * time.Second):
+				t.Error("did not start four ranges")
 				return
 			}
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		http.ServeContent(w, r, "video.mp4", time.Time{}, bytes.NewReader(data))
+		io.Copy(w, part)
 	}))
-	register := b.base + "/" + b.secret + "/1"
-	// A 64 MiB mpv cache forces multiple 16 MiB windows for this fixture.
-	token, _ := request(t, "POST", register, addonURL, http.Header{"X-Mpv-Cache-Bytes": {"67108864"}}, 200)
-	stream := b.base + "/play/" + string(token)
-	client := http.Client{Timeout: 15 * time.Second}
-	for _, part := range []struct {
-		interval string
-		want     []byte
-	}{{"bytes=0-", data}, {"bytes=17999999-18000018", data[17999999:18000019]}} {
-		req, _ := http.NewRequest("GET", stream, nil)
-		req.Header.Set("Range", part.interval)
-		resp, err := client.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil || resp.StatusCode != 206 || !bytes.Equal(got, part.want) {
-			t.Fatalf("%s: HTTP %d, %d bytes, %v", part.interval, resp.StatusCode, len(got), err)
+	id, _ := request(t, "POST", b.base+"/"+b.secret+"/handle", addonURL, nil, 200)
+	resp, err := (&http.Client{Timeout: 90 * time.Second}).Get(b.base + "/play/" + string(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, want := make([]byte, 128<<10), make([]byte, 128<<10)
+	for off := int64(0); off < size; off += int64(len(got)) {
+		data.ReadAt(want, off)
+		if _, err := io.ReadFull(resp.Body, got); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("stream mismatch at %d: %v", off, err)
 		}
 	}
-	t.Logf("peak concurrent ranges: %d, addon visits: %d", peak.Load(), redirects.Load())
-	if peak.Load() < 2 || peak.Load() > defaultThreads || redirects.Load() != 2 {
-		t.Fatal("expected parallel reads, initial resolution and one refresh after 502")
+	if !atEOF(resp.Body) {
+		t.Fatal("trailing data")
 	}
-	dashboard, _ := request(t, "GET", backend+"/api/tasks", "", nil, 200)
-	if bytes.Contains(dashboard, []byte("private")) || bytes.Contains(dashboard, []byte(".invalid")) {
-		t.Fatal("sensitive information in dashboard")
+	connections := 0
+	sockets.Range(func(_, _ any) bool { connections++; return true })
+	s := b.live.Load().source.stats
+	t.Logf("1 GiB checked byte-for-byte: requests=%d TCP=%d peak=%d %s", calls.Load(), connections, peak.Load(), s.summary())
+	if calls.Load() != 65 || connections != 4 || peak.Load() != 4 || s.opened.Load() != 4 || s.reused.Load() != 61 || s.downloaded.Load() != size {
+		t.Fatal("connection or range budget exceeded")
 	}
-	request(t, "DELETE", register, "", nil, 204)
-	assertTasksReleased(t, backend)
 }
 
-func assertTasksReleased(t *testing.T, backend string) {
-	t.Helper()
-	for range 50 {
-		body, _ := request(t, "GET", backend+"/api/tasks", "", nil, 200)
-		if strings.TrimSpace(string(body)) == "[]" {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
+func TestIdleConnectionReuse(t *testing.T) {
+	t.Parallel()
+	data := make([]byte, probeSize+1)
+	b := testBridge(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader(data))
+	}))
+	id, _ := request(t, "POST", b.base+"/"+b.secret+"/handle", addonURL, nil, 200)
+	play := b.base + "/play/" + string(id)
+	request(t, "HEAD", play, "", nil, 200)
+	time.Sleep(21 * time.Second)
+	request(t, "GET", play, "", http.Header{"Range": {"bytes=-1"}}, 206)
+	s := b.live.Load().source.stats
+	if s.opened.Load() != 1 || s.reused.Load() != 1 {
+		t.Fatal(s.summary())
 	}
-	t.Fatal("task not released")
 }
