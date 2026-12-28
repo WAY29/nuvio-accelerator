@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
 	_ "embed"
+	"errors"
+	"fmt"
 	"log"
 	"math"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -19,6 +25,8 @@ var trayIcon []byte
 func runTray(player, dir string, cfg streamConfig) error {
 	b := newBridge(cfg)
 	var logs logBuffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	log.SetOutput(&logs)
 	log.SetFlags(log.Ltime)
 	mygo.App.SetName(appName)
@@ -41,6 +49,66 @@ func runTray(player, dir string, cfg streamConfig) error {
 			}
 			window.Focus()
 		}
+		setPlayerPath := func() {
+			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Title:       "选择 Nuvio 可执行文件",
+				DefaultPath: player,
+				ButtonLabel: "选择",
+				Message:     "请选择 Nuvio 可执行文件；macOS 也可以选择 Nuvio.app。",
+			})
+			if err != nil {
+				mygo.Dialog.Error("无法选择 Nuvio 路径", err.Error())
+				return
+			}
+			if len(paths) == 0 {
+				return
+			}
+			selected, err := normalizePlayerPath(paths[0])
+			if err != nil {
+				mygo.Dialog.Error("Nuvio 路径无效", err.Error())
+				return
+			}
+			if err := savePlayerPath(filepath.Join(dir, playerPathFile), selected); err != nil {
+				mygo.Dialog.Error("无法保存 Nuvio 路径", err.Error())
+				return
+			}
+			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+				Type:    mygo.MessageInfo,
+				Title:   appName,
+				Message: "Nuvio 路径已保存。",
+				Detail:  "请重启加速器后生效。\n" + selected,
+				Buttons: []string{"确定"},
+			})
+		}
+		quit := func() {
+			confirmation, err := mygo.Dialog.Message(mygo.MessageOptions{
+				Type:               mygo.MessageQuestion,
+				Title:              appName,
+				Message:            "确定要退出加速器和 Nuvio 吗？",
+				Detail:             "退出后，被加速器 Hook 的 Nuvio 将无法继续播放。",
+				Buttons:            []string{"取消", "退出"},
+				DefaultButton:      0,
+				CancelButton:       0,
+				DestructiveButtons: []int{1},
+			})
+			if err != nil {
+				log.Printf("Exit confirmation: %v", err)
+				return
+			}
+			if confirmation.Button == 1 {
+				mygo.App.Quit()
+			}
+		}
+		menu := mygo.NewMenu([]*mygo.MenuItem{
+			{Label: "设置 Nuvio 路径", Click: func(*mygo.MenuItem, *mygo.Window) { setPlayerPath() }},
+			{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { quit() }},
+		})
+		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+			cancel()
+			if tray != nil {
+				tray.Destroy()
+			}
+		})
 		if err != nil {
 			if runtime.GOOS != "linux" {
 				result = err
@@ -50,16 +118,32 @@ func runTray(player, dir string, cfg streamConfig) error {
 			log.Printf("Tray unavailable: %v", err)
 			showLogs()
 		} else {
-			mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
 			tray.OnClick(showLogs)
 			if runtime.GOOS == "linux" {
 				// Some AppIndicator hosts only offer a menu, not a click event.
-				tray.SetMenu(mygo.NewMenu([]*mygo.MenuItem{{Label: "查看日志", Click: func(*mygo.MenuItem, *mygo.Window) { showLogs() }}}))
+				menu.Insert(0, &mygo.MenuItem{Label: "查看日志", Click: func(*mygo.MenuItem, *mygo.Window) { showLogs() }})
+				menu.Insert(1, mygo.Separator())
+				tray.SetMenu(menu)
+			} else {
+				tray.OnRightClick(func() {
+					tray.SetMenu(menu)
+					tray.PopUpMenu()
+					tray.SetMenu(nil)
+				})
 			}
 		}
 		go func() {
-			err := run(player, dir, b)
+			err := runContext(ctx, player, dir, b)
+			if ctx.Err() != nil {
+				return
+			}
 			mygo.RunOnMain(func() {
+				var exit *exec.ExitError
+				if err != nil && !errors.As(err, &exit) {
+					log.Printf("Nuvio launch failed: %v", err)
+					mygo.Dialog.Error("Nuvio 启动失败", err.Error())
+					return
+				}
 				result = err
 				mygo.App.Quit()
 			})
@@ -69,6 +153,20 @@ func runTray(player, dir string, cfg streamConfig) error {
 		return err
 	}
 	return result
+}
+
+func normalizePlayerPath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "darwin" && strings.EqualFold(filepath.Ext(path), ".app") {
+		path = filepath.Join(path, "Contents", "MacOS", "Nuvio")
+	}
+	if err := requireFile(path); err != nil {
+		return "", fmt.Errorf("请选择 Nuvio 可执行文件: %w", err)
+	}
+	return path, nil
 }
 
 func logWindow(logs *logBuffer, b *bridge) *mygo.Window {

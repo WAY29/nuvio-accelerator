@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,10 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 var buildID = "dev"
+
+const playerPathFile = "nuvio-path.txt"
 
 func requireFile(path string) error {
 	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
@@ -23,6 +27,10 @@ func requireFile(path string) error {
 }
 
 func run(player, dir string, b *bridge) error {
+	return runContext(context.Background(), player, dir, b)
+}
+
+func runContext(ctx context.Context, player, dir string, b *bridge) error {
 	player, err := filepath.Abs(player)
 	if err != nil {
 		return err
@@ -36,7 +44,7 @@ func run(player, dir string, b *bridge) error {
 	}
 	defer listen.Close()
 	defer b.close()
-	nuvio := exec.Command(player)
+	nuvio := exec.CommandContext(ctx, player)
 	nuvio.Dir = filepath.Dir(player)
 	nuvio.Env = append(os.Environ(), fmt.Sprintf("NUVIO_ACCELERATOR=%d/%s", listen.Addr().(*net.TCPAddr).Port, b.secret))
 	log.Printf("Native streaming (%s): up to %d connections, %d MiB ranges, %d MiB prefetch budget", buildID, b.threads, b.chunkMiB, b.prefetchWindow("")/mib)
@@ -53,6 +61,21 @@ func run(player, dir string, b *bridge) error {
 	log.Print("Full playback URLs may contain API keys or tokens. Redact before sharing.")
 	log.Printf("Starting %s", player)
 	return nuvio.Run()
+}
+
+func loadPlayerPath(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func savePlayerPath(path, player string) error {
+	return os.WriteFile(path, []byte(player+"\n"), 0o600)
 }
 
 func launch() error {
@@ -72,7 +95,13 @@ func launch() error {
 		return errors.New("-threads must be between 1 and 16")
 	}
 	if *player == "" {
-		*player = installedPlayer()
+		*player, err = loadPlayerPath(filepath.Join(dir, playerPathFile))
+		if err != nil {
+			return err
+		}
+		if *player == "" {
+			*player = installedPlayer()
+		}
 	}
 	return runTray(*player, dir, cfg)
 }
