@@ -5,7 +5,7 @@
 ## 安装
 
 1. 安装 [Nuvio Desktop](https://github.com/NuvioMedia/NuvioDesktop/releases/latest)。
-2. 将 `nuvio-accelerator-windows-x64.zip` 完整解压到单独的文件夹，不要覆盖 Nuvio 的安装目录。
+2. 从[最新版本](https://github.com/WAY29/nuvio-accelerator/releases/latest)下载 `nuvio-accelerator-windows-x64.zip`，完整解压到单独的文件夹，不要覆盖 Nuvio 的安装目录。
 
 ## 使用
 

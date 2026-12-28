@@ -1,0 +1,52 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      # YY.MMDD.N or vYY.MMDD.N, e.g. v26.1228.1
+      - 'v?[0-9][0-9].[0-9][0-9][0-9][0-9].[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.created
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Validate release date and daily sequence
+        run: |
+          if [[ ! $GITHUB_REF_NAME =~ ^v?([0-9]{2})\.([0-9]{2})([0-9]{2})\.[1-9][0-9]*$ ]] ||
+             ! date -d "20${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}" >/dev/null; then
+            echo '::error::Expected [v]YY.MMDD.N with a valid date and a sequence starting at 1.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install Windows cross-compiler and ZIP tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64 zip unzip
+
+      - name: Test streaming and recovery
+        run: go test -race -tags=integration ./...
+
+      - name: Build and verify Windows package
+        run: |
+          make package VERSION="$GITHUB_REF_NAME"
+          unzip -t dist/nuvio-accelerator-windows-x64.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/nuvio-accelerator-windows-x64.zip \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
